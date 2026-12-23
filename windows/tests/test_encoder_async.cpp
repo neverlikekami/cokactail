@@ -54,6 +54,12 @@ public:
     bool enteredProcessOutput = false;
     bool releaseProcessOutput = false;
 
+    // Like Intel Quick Sync H.264: the first output is a format change, and each
+    // ProcessOutput call must be backed by its own METransformHaveOutput.
+    bool changesFormatFirst = false;
+    int outputEvents = 0;
+    int processOutputCalls = 0;
+
     void firePendingEvent(MediaEventType type) {
         ComPtr<IMFAsyncCallback> cb;
         ComPtr<IUnknown> state;
@@ -63,6 +69,7 @@ public:
             state = std::move(pendingState);
             nextEvent = type;
             hasNextEvent = true;
+            if (type == METransformHaveOutput) ++outputEvents;
         }
         if (!cb) return;
         ComPtr<IMFAsyncResult> ar;
@@ -170,6 +177,12 @@ public:
             enteredProcessOutput = true;
             blockCv.notify_all();
             blockCv.wait(lk, [&] { return releaseProcessOutput; });
+        }
+        if (changesFormatFirst) {
+            std::lock_guard eventLock(mu);
+            ++processOutputCalls;
+            if (outputEvents-- <= 0) return E_UNEXPECTED;
+            if (processOutputCalls == 1) return MF_E_TRANSFORM_STREAM_CHANGE;
         }
         return MF_E_TRANSFORM_NEED_MORE_INPUT;
     }
@@ -317,6 +330,29 @@ static void testHungProcessOutputDestroysAndCleansUpAfterUnblock() {
     CHECK(mock->shutdownCalls.load() == 1);
 }
 
+static void testFormatChangeWaitsForNextOutputEvent() {
+    ComPtr<MockAsyncMft> mock;
+    mock.Attach(new MockAsyncMft());
+    mock->changesFormatFirst = true;
+    std::vector<uint8_t> nv12(64 * 64 * 3 / 2, 0x80);
+
+    Encoder enc;
+    std::string err;
+    CHECK(EncoderTestAccess::attachMock(enc, mock.Get(), 64, 64, 200, &err));
+    mock->firePendingEvent(METransformNeedInput);
+    CHECK(enc.encodeNv12(nv12.data(), 0, true, &err));
+
+    mock->firePendingEvent(METransformHaveOutput);
+    CHECK(mock->processOutputCalls == 1);
+    mock->firePendingEvent(METransformHaveOutput);
+    CHECK(mock->processOutputCalls == 2);
+
+    // The encoder is still usable: no error was recorded and events keep flowing.
+    mock->firePendingEvent(METransformNeedInput);
+    CHECK(enc.encodeNv12(nv12.data(), 3000, false, &err));
+    CHECK(mock->processInputCalls.load() == 2);
+}
+
 int main() {
     const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     CHECK(SUCCEEDED(comHr) || comHr == RPC_E_CHANGED_MODE);
@@ -326,6 +362,7 @@ int main() {
     testHungOutputTimesOutAndDestroysFast();
     testLateCallbackAfterDestroyIsSafe();
     testHungProcessOutputDestroysAndCleansUpAfterUnblock();
+    testFormatChangeWaitsForNextOutputEvent();
 
     MFShutdown();
     if (SUCCEEDED(comHr)) CoUninitialize();

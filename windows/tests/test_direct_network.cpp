@@ -113,20 +113,20 @@ int main() {
         if (elevated) {
             CHECK(applyTestSddl(dir, L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"));
             CHECK(applyTestSddl(keyPath, L"D:P(A;;FA;;;SY)(A;;FA;;;BA)"));
+            CHECK(settings::refreshLocalKeyAcl(keyPath));
+            CHECK(settings::verifyLocalKeyAcl(dir, true));
+            CHECK(settings::verifyLocalKeyAcl(keyPath, true));
+            CHECK(settings::readLocalKey(keyPath) == keyB);
+
+            // Unauthorized Users read ACE is rejected by read+write ACL verification and repaired on refresh.
+            CHECK(applyTestSddl(keyPath, L"D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;BU)"));
+            CHECK(settings::verifyLocalKeyAcl(keyPath, false));
+            CHECK(!settings::verifyLocalKeyAcl(keyPath, true));
+            CHECK(settings::refreshLocalKeyAcl(keyPath));
+            CHECK(settings::verifyLocalKeyAcl(keyPath, true));
         } else {
             std::puts("SKIP: SYSTEM-only ACL repair needs an elevated process");
         }
-        CHECK(settings::refreshLocalKeyAcl(keyPath));
-        CHECK(settings::verifyLocalKeyAcl(dir, true));
-        CHECK(settings::verifyLocalKeyAcl(keyPath, true));
-        CHECK(settings::readLocalKey(keyPath) == keyB);
-
-        // Unauthorized Users read ACE is rejected by read+write ACL verification and repaired on refresh.
-        CHECK(applyTestSddl(keyPath, L"D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;OW)(A;;FR;;;BU)"));
-        CHECK(settings::verifyLocalKeyAcl(keyPath, false));
-        CHECK(!settings::verifyLocalKeyAcl(keyPath, true));
-        CHECK(settings::refreshLocalKeyAcl(keyPath));
-        CHECK(settings::verifyLocalKeyAcl(keyPath, true));
 
         settings::removeLocalKey(keyA, keyPath);
         CHECK(settings::readLocalKey(keyPath) == keyB);

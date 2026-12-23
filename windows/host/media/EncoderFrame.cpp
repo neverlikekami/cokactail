@@ -266,6 +266,9 @@ bool Encoder::drainOutput(AsyncState& st, std::string* err, bool* producedOut) {
                         }
                     }
                 }
+                // An async MFT announces the re-typed output with another METransformHaveOutput;
+                // asking again before that fails with E_UNEXPECTED (Intel Quick Sync H.264).
+                if (st.events) return true;
                 continue;
             }
             if (!requireHr(hr, "ProcessOutput", err)) return false;
