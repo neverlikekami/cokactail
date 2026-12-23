@@ -1,6 +1,7 @@
 import { api } from './api.js';
 import { displayModeControls, getDisplayModeVersion, resolveOfferMaxSize, sameOfferMaxSize, viewerMatchTarget, windowsDisplayModes } from './display-mode.js';
 import { localizeError, t } from './i18n.js';
+import { displayShortcutFields } from './display-shortcut-fields.js';
 import { el, formatNetworkPath, renderStreamPanel, segmentedField } from './panel-stream.js';
 
 export { formatNetworkPath };
@@ -35,6 +36,7 @@ export function installPanels({
   toolbar,
   zoom,
   touchViewer,
+  phoneViewer,
   input,
   getHost,
   setHost,
@@ -387,6 +389,11 @@ export function installPanels({
         controlsBox.append(modeHost);
         renderModeControls(hostSnapshot);
       }
+    }
+    if (!phoneViewer && (hostSnapshot.displays || []).length >= 2) {
+      const shortcutBox = el('div', null, 'controlsSection');
+      displayShortcutFields(shortcutBox);
+      content.append(el('div', null, 'panelDivider'), shortcutBox);
     }
     const generation = getSelectionGeneration();
     const listSignature = (h) =>

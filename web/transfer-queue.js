@@ -111,25 +111,34 @@ function sendUploadXhr({ file, isDir = false, name = '', relPath, destination, d
   });
 }
 
-export async function uploadPastedFiles(files, { signal, timeoutMs = 10000, keepAlive } = {}) {
+export async function uploadPastedFiles(items, { signal, timeoutMs = 10000, keepAlive, onProgress } = {}) {
   const transferId = makeTransferId();
-  const uploadedPaths = [];
-  for (const file of files) {
+  const uploaded = new Set();
+  const totalBytes = items.reduce((sum, item) => sum + item.size, 0);
+  let doneBytes = 0;
+  for (const item of items) {
     if (signal?.aborted) throw Object.assign(new Error(t('transfer.cancelled')), { aborted: true });
     keepAlive?.();
     const res = await sendUploadXhr({
-      file,
-      relPath: '',
+      file: item.file,
+      isDir: Boolean(item.isDir),
+      name: item.name,
+      relPath: item.isTopDir ? item.relPath : '',
       destination: 'clipboard',
       transferId,
       signal,
       timeoutMs,
       onActivity: keepAlive,
+      onProgress: (loaded) => onProgress?.(doneBytes + Math.min(item.size, loaded), totalBytes),
     });
     if (signal?.aborted) throw Object.assign(new Error(t('transfer.cancelled')), { aborted: true });
     keepAlive?.();
-    uploadedPaths.push(res?.path || `${transferId}/${res?.name || file.name}`);
+    doneBytes += item.size;
+    uploaded.add(item.isTopDir
+      ? `${transferId}/${item.topLevel}`
+      : res?.path || `${transferId}/${res?.name || item.file.name}`);
   }
+  const uploadedPaths = [...uploaded];
   if (uploadedPaths.length > 0) {
     if (signal?.aborted) throw Object.assign(new Error(t('transfer.cancelled')), { aborted: true });
     const commitCtrl = new AbortController();

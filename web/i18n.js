@@ -1,4 +1,4 @@
-export const I18N_VERSION = '78a18ab75fb4';
+export const I18N_VERSION = '663dc6155de9';
 
 export const SUPPORTED_LOCALES = [
   'en',
@@ -112,6 +112,11 @@ const EN_DICT = {
   "panel.codec": "Codec",
   "panel.hdr": "HDR",
   "panel.swapCtrlCmd": "Swap Ctrl / Cmd",
+  "panel.shortcutNext": "Next display",
+  "panel.shortcutPrev": "Previous display",
+  "panel.shortcutNumber": "Display by number",
+  "panel.shortcutPress": "Press keys…",
+  "panel.shortcutHint": "Click the keys to change them. Backspace turns a shortcut off.",
   "panel.automatic": "Automatic",
   "panel.automaticCodec": "Automatic ({codec})",
   "panel.relayFixAction": "Copy AI fix prompt",
@@ -164,6 +169,8 @@ const EN_DICT = {
   "transfer.toastSavedFolder": "Saved to {name} · {summary}",
   "transfer.toastPastedInto": "Pasted into {name} · {summary}",
   "transfer.toastPasteManual": "Copied to remote clipboard — press {shortcut}",
+  "transfer.pasteProgress": "Sending {name} · {pct}%",
+  "transfer.copyAgainHint": "or copy again to save here",
   "transfer.etaSeconds": "{s}s left",
   "transfer.etaMinutes": "{m}m {s}s left",
   "transfer.folderProgress": "{name}/ ({done}/{total} files)",

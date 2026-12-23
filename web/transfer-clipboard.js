@@ -8,6 +8,9 @@ export { extractClipboardData };
 const CLIPBOARD_POST_TIMEOUT_MS = 5000;
 const CLIPBOARD_GET_TIMEOUT_MS = 10000;
 const PASTE_UPLOAD_STALL_TIMEOUT_MS = 10000;
+const PASTE_PROGRESS_DELAY_MS = 600;
+const COPY_AGAIN_MS = 700;
+const COPY_AGAIN_WAIT_MS = 3000;
 
 function linkAbort(parentSignal, timeoutMs = 0) {
   const controller = new AbortController();
@@ -32,6 +35,7 @@ function linkAbort(parentSignal, timeoutMs = 0) {
 }
 
 export function installClipboard({
+  collectItems,
   getCurrent,
   getHostName,
   showTransferToast,
@@ -63,6 +67,10 @@ export function installClipboard({
   let lastSessionKey = null;
   let clipboardToastActive = false;
   let pasteHintShown = false;
+  let lastCopyAt = -Infinity;
+  let saveFilesUntil = 0;
+  let copiedFiles = null;
+  let justSaved = null;
 
   function clearActiveClipboardToast(restoreFocus = false) {
     if (!clipboardToastActive) return;
@@ -183,6 +191,9 @@ export function installClipboard({
     pendingRemoteAfterPost = false;
     pendingRemoteAfterPostSessionKey = null;
     pasteHintShown = false;
+    lastCopyAt = -Infinity;
+    saveFilesUntil = 0;
+    copiedFiles = null;
     clearActiveClipboardToast();
     abortClipboardGet();
     try { clipboardPostAbort?.abort(); } catch {}
@@ -330,6 +341,60 @@ export function installClipboard({
     return Boolean(commitRes?.pasted || commitRes?.dropped || commitRes?.pending);
   }
 
+  async function sendPastedFiles({ files, entries }, controller, keepAlive) {
+    // Listing a large folder can outlast the paste timeout, so count each step as progress.
+    const { items, topLevelNames } = await collectItems(entries || [], files, () => {
+      if (controller.signal.aborted) throw Object.assign(new Error(t('transfer.cancelled')), { aborted: true });
+      keepAlive?.();
+    });
+    if (!items.length) throw new Error(t('transfer.emptyFolder'));
+    const name = topLevelNames.length === 1 ? topLevelNames[0].name : t('transfer.fileCount', { count: topLevelNames.length });
+    const startedAt = performance.now();
+    let shown = -1;
+    try {
+      await uploadPastedFiles(items, {
+        signal: controller.signal,
+        timeoutMs: PASTE_UPLOAD_STALL_TIMEOUT_MS,
+        keepAlive,
+        onProgress: (loaded, total) => {
+          const pct = total > 0 ? Math.min(100, Math.floor((loaded / total) * 100)) : 100;
+          if (pct === shown || performance.now() - startedAt < PASTE_PROGRESS_DELAY_MS) return;
+          shown = pct;
+          showTransferToast(t('transfer.pasteProgress', { name, pct }), {
+            actionLabel: t('transfer.cancel'),
+            onAction: () => controller.abort(),
+          });
+        },
+      });
+    } finally {
+      if (shown >= 0) hideTransferToast({ restoreFocus: true });
+    }
+  }
+
+  const copiedNames = (files) => files.map((f) => `${f.name}:${f.size}`).join('|');
+
+  async function saveCopiedFiles({ files, sessKey }) {
+    justSaved = { names: copiedNames(files), until: performance.now() + COPY_AGAIN_WAIT_MS };
+    copiedFiles = null;
+    saveFilesUntil = 0;
+    clipboardToastActive = false;
+    hideTransferToast();
+    if (activeSessionKey() !== sessKey) return;
+    if (Object.keys(sessionHeaders()).length) {
+      try { await api('/api/auth/download', 'POST'); }
+      catch (error) { showTransferToast(error.message); return; }
+      if (activeSessionKey() !== sessKey) return;
+    }
+    for (const file of files) {
+      const link = document.createElement('a');
+      link.href = '/api/files/download?token=' + encodeURIComponent(file.token);
+      link.download = file.name;
+      document.body.append(link);
+      link.click();
+      link.remove();
+    }
+  }
+
   async function syncClipboardBeforePaste(pastedPayload, { force = false, signal, keepAlive } = {}) {
     const sessKey = activeSessionKey();
     if (!sessKey || signal?.aborted) return false;
@@ -348,13 +413,15 @@ export function installClipboard({
     cancelPendingClipboardWrite();
     let local;
     if (pastedPayload !== undefined) {
-      if (pastedPayload?.kind === 'files' && pastedPayload.files?.length > 0) {
-        const { files } = pastedPayload;
-        const sig =
-          files.length === 1 && files[0].type?.startsWith('image/')
+      if (pastedPayload?.kind === 'files' && (pastedPayload.files?.length > 0 || pastedPayload.entries?.length > 0)) {
+        const { files, entries } = pastedPayload;
+        // What is inside a folder may have changed since it was last sent, so never treat it as seen.
+        const sig = entries
+          ? `entries:${Date.now()}`
+          : files.length === 1 && files[0].type?.startsWith('image/')
             ? await imageSig(files[0], files[0].type)
             : filesSig(files);
-        local = { kind: 'files', files, sig };
+        local = { kind: 'files', files, entries, sig };
       } else if (pastedPayload?.kind === 'html' && pastedPayload.html) {
         const text = pastedPayload.text || '';
         local = { kind: 'html', html: pastedPayload.html, text, sig: htmlSig(pastedPayload.html, text) };
@@ -426,7 +493,12 @@ export function installClipboard({
       pendingRemoteAfterPost = false;
       pendingRemoteAfterPostSessionKey = null;
       abortClipboardGet();
-      const postLink = linkAbort(signal);
+      // Leaving the window drops the paste keystroke, but files already on their way still go to the
+      // host clipboard, ready to be pasted by hand.
+      const released = () => local.kind === 'files' && signal?.aborted && signal.reason === 'release';
+      const postLink = linkAbort(local.kind === 'files' ? undefined : signal);
+      const onPasteAbort = () => { if (!released()) postLink.controller.abort(signal.reason); };
+      if (local.kind === 'files') signal?.addEventListener('abort', onPasteAbort, { once: true });
       const postCtrl = postLink.controller;
       clipboardPostAbort = postCtrl;
       inFlightPostSig = local.sig;
@@ -435,13 +507,14 @@ export function installClipboard({
       clipboardPostInFlight++;
       try {
         if (local.kind === 'files') {
-          await uploadPastedFiles(local.files, { signal: postCtrl.signal, timeoutMs: PASTE_UPLOAD_STALL_TIMEOUT_MS, keepAlive });
+          await sendPastedFiles(local, postCtrl, keepAlive);
         } else if (local.kind === 'html') {
           await fetchClipboardJson('POST', { html: local.html, text: local.text }, { signal: postCtrl.signal, timeoutMs: CLIPBOARD_POST_TIMEOUT_MS });
         } else if (local.kind === 'text') {
           await fetchClipboardJson('POST', { text: local.text }, { signal: postCtrl.signal, timeoutMs: CLIPBOARD_POST_TIMEOUT_MS });
         }
-        if (signal?.aborted || postCtrl.signal.aborted || activeSessionKey() !== sessKey) return false;
+        if ((signal?.aborted && !released()) || postCtrl.signal.aborted || activeSessionKey() !== sessKey) return false;
+        if (released()) showTransferToast(t('transfer.toastPasteManual', { shortcut: 'Ctrl+V' }), { autoHideMs: 6000 });
         if (postVersion === remoteClipboardVersion) {
           remoteOwnsClipboard = false;
           leftSinceRemoteOwnership = false;
@@ -450,13 +523,16 @@ export function installClipboard({
         }
         return true;
       } catch (err) {
-        const silentCancel = !err?.timedOut && (err?.aborted || err?.name === 'AbortError' || signal?.aborted || postCtrl.signal.aborted);
+        const stalled = signal?.aborted && signal.reason === 'timeout';
+        if (stalled) err = new Error(t('transfer.networkError'));
+        const silentCancel = !stalled && !err?.timedOut && (err?.aborted || err?.name === 'AbortError' || signal?.aborted || postCtrl.signal.aborted);
         if (!silentCancel && activeSessionKey() === sessKey) {
           showTransferToast(err.message, { autoHideMs: 4000 });
         }
         return false;
       } finally {
         postLink.cleanup();
+        signal?.removeEventListener('abort', onPasteAbort);
         if (clipboardPostAbort === postCtrl) clipboardPostAbort = null;
         if (inFlightPostSig === local.sig) {
           inFlightPostSig = null;
@@ -690,35 +766,38 @@ export function installClipboard({
       const label = files.length === 1
         ? t('transfer.downloadLabel', { name: files[0].name, size: formatBytes(files[0].size) })
         : `${t('transfer.download')} · ${t('transfer.fileCount', { count: files.length })} (${formatBytes(totalSize)})`;
+      // The second press copies the same files again; they are already being saved.
+      if (justSaved && performance.now() < justSaved.until && justSaved.names === copiedNames(files)) return;
+      copiedFiles = { files, sessKey };
+      if (performance.now() < saveFilesUntil) {
+        await saveCopiedFiles(copiedFiles);
+        return;
+      }
+      const offer = copiedFiles;
       clipboardToastActive = true;
-      showTransferToast(label, {
+      showTransferToast(`${label}\n${t('transfer.copyAgainHint')}`, {
         actionLabel: t('transfer.download'),
-        onAction: async () => {
-          clipboardToastActive = false;
-          hideTransferToast();
-          if (activeSessionKey() !== sessKey) return;
-          if (Object.keys(sessionHeaders()).length) {
-            try { await api('/api/auth/download', 'POST'); }
-            catch (error) { showTransferToast(error.message); return; }
-            if (activeSessionKey() !== sessKey) return;
-          }
-          for (const file of files) {
-            const link = document.createElement('a');
-            link.href = '/api/files/download?token=' + encodeURIComponent(file.token);
-            link.download = file.name;
-            document.body.append(link);
-            link.click();
-            link.remove();
-          }
-        },
+        onAction: () => { void saveCopiedFiles(offer); },
         autoHideMs: 12000,
       });
     }
   }
 
+  // Called for each copy shortcut sent to the host. A web page cannot put files on this device's
+  // clipboard, so pressing copy twice saves the copied files here instead.
   function noteRemoteClipboardAction() {
     if (!activeSessionKey()) return;
+    const now = performance.now();
+    const again = now - lastCopyAt < COPY_AGAIN_MS;
+    const offer = copiedFiles;
+    lastCopyAt = again ? -Infinity : now;
+    saveFilesUntil = 0;
+    copiedFiles = null;
     claimRemoteOwnership();
+    if (!again) return;
+    // The host may not have reported the first copy yet; save when it does.
+    if (offer) void saveCopiedFiles(offer);
+    else saveFilesUntil = now + COPY_AGAIN_WAIT_MS;
   }
 
   return { activeSessionKey, resetSession, commitDroppedFiles, syncClipboardBeforePaste, noteRemoteClipboardAction, handleRemoteMessage };

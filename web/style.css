@@ -746,7 +746,7 @@ body.view-mode {
 #transferToastText {
   overflow: hidden;
   text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: pre;
 }
 #transferToastAction {
   border: 0;
@@ -1684,6 +1684,9 @@ dialog select:hover {
 .controlsSection .field { padding: 0 4px 0 10px; min-height: 32px; }
 .controlsSection .segmented button { min-width: 52px; text-align: center; }
 .controlsSection .sub { margin: 0; }
+.shortcutKeys { flex: none; min-width: 104px; padding: 5px 10px; font-size: 12.5px; font-weight: 530; line-height: 1.2; white-space: nowrap; }
+.shortcutKeys[aria-pressed='true'] { background: var(--accent-soft); color: var(--accent-ink); }
+.controlsSection > .field + .sub { padding: 0 4px 0 10px; }
 #panelContent .sub {
   margin: 8px 0 4px;
 }

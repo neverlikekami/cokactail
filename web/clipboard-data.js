@@ -18,6 +18,12 @@ export function extractClipboardData(dt) {
       }
     }
   }
+  // A folder shows up among the files as something that cannot be read, so walk its entry instead.
+  // Entries are only available during the paste event.
+  const entries = Array.from(dt.items || [])
+    .map((item) => (item.kind === 'file' && item.webkitGetAsEntry ? item.webkitGetAsEntry() : null))
+    .filter(Boolean);
+  if (entries.some((entry) => entry.isDirectory)) return { kind: 'files', files: rawFiles, entries };
   if (rawFiles.length) {
     const ts = Date.now();
     const files = rawFiles.map((file, i) => {

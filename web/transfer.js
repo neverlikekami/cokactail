@@ -10,18 +10,20 @@ const DROP_PROBE_MOVE_PX = 12;
 const DROP_STALE_PX = 16;
 const DROP_FINAL_PROBE_TIMEOUT_MS = 280;
 
-async function readAllDirectoryEntries(dirEntry) {
+async function readAllDirectoryEntries(dirEntry, onStep) {
   const reader = dirEntry.createReader();
   const entries = [];
   while (true) {
     const batch = await new Promise((resolve, reject) => reader.readEntries(resolve, reject));
+    onStep?.();
     if (!batch || batch.length === 0) break;
     entries.push(...batch);
   }
   return entries;
 }
 
-async function walkEntry(entry, prefix, topLevel, isTopDir, out) {
+async function walkEntry(entry, prefix, topLevel, isTopDir, out, onStep) {
+  onStep?.();
   if (entry.isFile) {
     const file = await new Promise((resolve, reject) => entry.file(resolve, reject));
     const relPath = prefix ? `${prefix}/${entry.name}` : (file.name || entry.name || 'file');
@@ -39,7 +41,7 @@ async function walkEntry(entry, prefix, topLevel, isTopDir, out) {
     return;
   }
   if (entry.isDirectory) {
-    const children = await readAllDirectoryEntries(entry);
+    const children = await readAllDirectoryEntries(entry, onStep);
     const nextPrefix = prefix ? `${prefix}/${entry.name}` : entry.name;
     if (children.length === 0) {
       out.push({
@@ -56,12 +58,12 @@ async function walkEntry(entry, prefix, topLevel, isTopDir, out) {
       return;
     }
     for (const child of children) {
-      await walkEntry(child, nextPrefix, topLevel, true, out);
+      await walkEntry(child, nextPrefix, topLevel, true, out, onStep);
     }
   }
 }
 
-async function collectDroppedItems(entries, fallbackFiles) {
+async function collectDroppedItems(entries, fallbackFiles, onStep) {
   const items = [];
   const topLevelNames = [];
   if (entries.length > 0) {
@@ -69,7 +71,7 @@ async function collectDroppedItems(entries, fallbackFiles) {
       const name = entry.name || 'file';
       const isDir = Boolean(entry.isDirectory);
       topLevelNames.push({ name, isDir });
-      await walkEntry(entry, '', name, isDir, items);
+      await walkEntry(entry, '', name, isDir, items, onStep);
     }
     return { items, topLevelNames };
   }
@@ -261,6 +263,7 @@ export function installTransfer({ stage, zoom, getCurrent, getDisplay, getHostNa
   };
 
   const clipboard = installClipboard({
+    collectItems: collectDroppedItems,
     getCurrent,
     getHostName,
     showTransferToast,
