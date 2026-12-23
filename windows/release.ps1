@@ -175,7 +175,10 @@ else:
         if bad is not None:
             raise RuntimeError(f"ZIP integrity check failed on {bad}")
 '@
-        & $pythonExe @pythonArgs -c $zipScript $bundle $zipPath
+        # Run from a file: Windows PowerShell 5.1 strips the quotes from inline code.
+        $scriptPath=Join-Path $stage 'zipScript.py'
+        [System.IO.File]::WriteAllText($scriptPath, $zipScript)
+        & $pythonExe @pythonArgs $scriptPath $bundle $zipPath
         if ($LASTEXITCODE -ne 0) { throw "Failed to create ZIP archive at $zipPath" }
     } else {
         Compress-Archive -Path $bundle -DestinationPath $zipPath -CompressionLevel Optimal
@@ -261,7 +264,10 @@ with open(dst_path, "wb") as f:
     f.write(header)
     f.write(comp)
 '@
-        & $pythonExe @pythonArgs -c $lzmaScript $bundle $lzmaPath
+        # Run from a file: Windows PowerShell 5.1 strips the quotes from inline code.
+        $scriptPath=Join-Path $stage 'lzmaScript.py'
+        [System.IO.File]::WriteAllText($scriptPath, $lzmaScript)
+        & $pythonExe @pythonArgs $scriptPath $bundle $lzmaPath
         if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $lzmaPath)) {
             throw "Failed to build and compress solid tar payload with BCJ x86 + LZMA1"
         }
