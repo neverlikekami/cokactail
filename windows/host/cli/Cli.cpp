@@ -1,4 +1,5 @@
 #include "Cli.h"
+#include "AccessLog.h"
 #include "PasswordAuth.h"
 #include "CliInternal.h"
 #include "DirectNetwork.h"
@@ -90,6 +91,7 @@ void printHelp() {
         "  cokacremote url                     Print this device's HTTPS remote desktop URL\n"
         "  cokacremote update                  Check for updates and install if available\n"
         "  cokacremote password                Set or change the remote password\n"
+        "  cokacremote log [N]                 Show the last N sign-ins and sessions (default 50)\n"
         "  cokacremote direct off              Disable Direct Network listener\n"
         "  cokacremote direct rotate-token     Generate a new Direct Network passcode\n"
         "  cokacremote display add [--width W] [--height H] [--hidpi]\n"
@@ -435,7 +437,7 @@ bool isCliCommand(const std::vector<std::string>& args) {
     if (args.size() < 2) return false;
     const auto& cmd = args[1];
     return cmd == "start" || cmd == "stop" || cmd == "url" || cmd == "status" ||
-           cmd == "update" || cmd == "password" || cmd == "direct" || cmd == "display" || cmd == "wake" ||
+           cmd == "update" || cmd == "password" || cmd == "log" || cmd == "direct" || cmd == "display" || cmd == "wake" ||
            cmd == "help" || cmd == "--help" || cmd == "-h";
 }
 
@@ -462,6 +464,14 @@ int runCli(const std::vector<std::string>& args, bool attachConsole) {
         if (localApi(L"POST", L"/api/password", record).status != 200)
             return fail("Cannot set password. Check that the local host is running.");
         std::puts("Password saved. Existing remote sessions closed.");
+        return 0;
+    }
+    if (cmd == "log") {
+        const int count = args.size() > 2 ? parseIntStrict(args[2]).value_or(0) : 50;
+        if (count < 1) return fail("Usage: cokacremote log [N]");
+        const auto lines = AccessLog(AccessLog::defaultPath()).tail(static_cast<size_t>(count));
+        if (lines.empty()) std::puts("No remote access recorded yet.");
+        for (const auto& line : lines) std::puts(line.c_str());
         return 0;
     }
     if (cmd == "direct") return runDirect(args);

@@ -110,7 +110,7 @@ bool originMatches(const std::string& actual, const std::string& expected) {
     return !actual.empty() && toLowerCopy(actual) == toLowerCopy(expected);
 }
 std::string makeDirectCookie(const std::string& token, bool secure) {
-    std::string c = "tr_direct=" + token + "; HttpOnly; SameSite=Lax; Path=/";
+    std::string c = "tr_direct=" + token + "; HttpOnly; SameSite=Lax; Path=/; Max-Age=31536000";
     if (secure) c += "; Secure";
     return c;
 }
@@ -257,6 +257,16 @@ void registerTailnetAuth(http::Server& server, HostState& state) {
                                    r.get_header_value(TR_AUTH_HEADER).c_str(), cookie.c_str(),
                                    r.body.data(), r.body.size(), &out);
         r.authId = out.id;
+        if (r.method == "POST" && r.path == "/api/auth/password") {
+            const std::string peer = peerIP(r);
+            const std::string_view json = out.json;
+            if (status == 200) state.accessLog.record("login-ok", {{"peer", peer}});
+            else if (status == 429) state.accessLog.recordLimited("login-blocked", peer);
+            else if (json.find("password-unset") != json.npos) state.accessLog.recordLimited("login-refused", peer);
+            else if (json.find("password-invalid") != json.npos) state.accessLog.record("login-failed", {{"peer", peer}});
+        } else if (status == 200 && r.path == "/api/auth/logout") {
+            state.accessLog.record("logout", {{"peer", peerIP(r)}});
+        }
         // Only discovery routes and cookie-authorized downloads may proceed without a grant.
         if (!status && !out.id && !tr_auth_open_route(r.method.c_str(), r.path.c_str()) &&
             !(r.method == "GET" && r.path == "/api/files/download")) {
@@ -290,7 +300,10 @@ void registerTailnetAuth(http::Server& server, HostState& state) {
         auto host = r.get_header_value("Host");
         bool allowed = hostLocal;
         if (!allowed && !state.test && !r.has_header("Tailscale-Funnel-Request")) {
-            if (isLoopbackPeerSystemTailscaled(r.remote_port, state.port)) {
+            const bool proxyOk = state.tailscaleProxyVerifier
+                ? state.tailscaleProxyVerifier(r.remote_port, state.port)
+                : isLoopbackPeerSystemTailscaled(r.remote_port, state.port);
+            if (proxyOk) {
                 std::lock_guard lock(state.mutex);
                 if (host == state.net.authority && !host.empty()) {
                     auto ip = peerIP(r);

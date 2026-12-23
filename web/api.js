@@ -1,4 +1,4 @@
-import { localizeError, localizeUnexpectedResponse } from './i18n.js';
+import { localizeError, localizeUnexpectedResponse, t } from './i18n.js';
 
 const CLIENT_ID_KEY = 'cokacremote.clientId';
 const CLIENT_ID_RE = /^[a-zA-Z0-9_-]{8,64}$/;
@@ -40,11 +40,44 @@ export function getClientId(storage) {
   return id;
 }
 
-// An authenticated connection belongs to this page only. Reloading or opening
-// another tab must never restore it from a shared browser profile.
+// An authenticated connection belongs to this page. The one exception is
+// reloading it: the token is put in this tab's sessionStorage as the page goes
+// away and taken out again as it loads, so it is never there while the page is
+// open (a duplicated tab gets nothing) and never in the shared browser profile.
+const RESUME_KEY = 'cokacremote.resume';
+const RESUME_WINDOW_MS = 15000;
+const SESSION_RE = /^[0-9a-f]{64}$/;
 let session = '';
 let heartbeat;
 let generation = 0;
+
+export function holdSessionForReload() {
+  clearInterval(heartbeat);
+  if (!session) return;
+  try {
+    sessionStorage.setItem(RESUME_KEY, JSON.stringify({ session, at: Date.now() }));
+  } catch {}
+  session = '';
+  generation++;
+}
+
+export function resumeSession(isReload) {
+  let saved = null;
+  try {
+    saved = JSON.parse(sessionStorage.getItem(RESUME_KEY));
+    sessionStorage.removeItem(RESUME_KEY);
+  } catch {}
+  if (session || !saved || !SESSION_RE.test(saved.session || '')) return false;
+  const age = Date.now() - saved.at;
+  session = saved.session;
+  if (!isReload || !(age >= 0 && age <= RESUME_WINDOW_MS)) {
+    logout();
+    return false;
+  }
+  startHeartbeat();
+  return true;
+}
+
 export function sessionHeaders() {
   return session ? { 'X-CokacRemote-Session': session } : {};
 }
@@ -66,13 +99,20 @@ export async function login(password) {
     method: 'POST', body: new TextEncoder().encode(password), redirect: 'error', cache: 'no-store',
   });
   const data = await response.json();
-  if (!response.ok || !/^[0-9a-f]{64}$/.test(data.session || '')) {
+  if (!response.ok || !SESSION_RE.test(data.session || '')) {
     throw Object.assign(new Error('Login failed'), {
       code: data.code, wait: Number(response.headers.get('Retry-After')) || 1,
     });
   }
   if (generation !== attempt) return false;
   session = data.session;
+  startHeartbeat();
+  return true;
+}
+
+function startHeartbeat() {
+  const attempt = generation;
+  clearInterval(heartbeat);
   heartbeat = setInterval(async () => {
     try {
       const response = await fetch('/api/auth/ping', {
@@ -84,7 +124,6 @@ export async function login(password) {
       }
     } catch { /* Network interruption. Reuse the current grant while it is valid. */ }
   }, 30000);
-  return true;
 }
 
 export async function api(path, method = 'GET', body, { signal } = {}) {
@@ -94,32 +133,48 @@ export async function api(path, method = 'GET', body, { signal } = {}) {
     return initial;
   }
   let response;
-  if (method === 'GET' && path === '/api/status' && body === undefined && window.__trStatusFetch) {
-    const prefetched = window.__trStatusFetch;
-    window.__trStatusFetch = null;
-    response = await prefetched;
-  } else {
-    response = await fetch(path, {
-      method,
-      cache: 'no-store',
-      redirect: 'error',
-      headers: body === undefined ? sessionHeaders() : { ...sessionHeaders(), 'Content-Type': 'application/json' },
-      body: body === undefined ? undefined : JSON.stringify(body),
-      signal,
-    });
+  let text;
+  try {
+    if (method === 'GET' && path === '/api/status' && body === undefined && window.__trStatusFetch) {
+      const prefetched = window.__trStatusFetch;
+      window.__trStatusFetch = null;
+      response = await prefetched;
+    } else {
+      response = await fetch(path, {
+        method,
+        cache: 'no-store',
+        redirect: 'error',
+        headers: body === undefined ? sessionHeaders() : { ...sessionHeaders(), 'Content-Type': 'application/json' },
+        body: body === undefined ? undefined : JSON.stringify(body),
+        signal,
+      });
+    }
+    text = await response.text();
+  } catch (err) {
+    if (err instanceof TypeError) {
+      const error = new Error(t('conn.lost'));
+      error.detail = err.message || String(err);
+      error.cause = err;
+      throw error;
+    }
+    throw err;
   }
-  const text = await response.text();
   let data;
   try {
     data = text ? JSON.parse(text) : {};
   } catch {
-    throw new Error(localizeUnexpectedResponse(response.status));
+    const error = new Error(localizeUnexpectedResponse(response.status));
+    error.status = response.status;
+    error.detail = `Unexpected response (HTTP ${response.status})`;
+    throw error;
   }
   if (!response.ok) {
-    const error = new Error(localizeError(data.error, data.code, response.status));
+    const rawError = typeof data.error === 'string' ? data.error.trim() : '';
+    const error = new Error(localizeError(rawError, data.code, response.status));
     error.status = response.status;
     error.code = data.code;
     error.authRequired = Boolean(data.authRequired);
+    error.detail = rawError || `HTTP ${response.status}`;
     throw error;
   }
   return data;

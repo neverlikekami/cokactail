@@ -1,5 +1,6 @@
 #include "transfer/DropTargetProbe.h"
 #include "HostInternal.h"
+#include "I18n.h"
 #include "Service.h"
 #include "WinFs.h"
 #include <objbase.h>
@@ -35,6 +36,25 @@ bool parseBitrateLimit(JsonVal body, int& out, std::string* err = nullptr) {
         return false;
     }
     out = int(std::clamp(value.num(), 1., 50.)) * 1000000;
+    return true;
+}
+struct StreamOptions {
+    std::optional<int> fps;
+    std::optional<int> cap;
+    std::optional<bool> showCursor;
+};
+bool parseStreamOptions(JsonVal body, StreamOptions& out, std::string* err = nullptr) {
+    if (!body["fps"].isNull()) {
+        int v = 0;
+        if (!parseFrameRate(body["fps"], v, err)) return false;
+        out.fps = v;
+    }
+    if (body.boolean("updateBitrate", false)) {
+        int v = 0;
+        if (!parseBitrateLimit(body, v, err)) return false;
+        out.cap = v;
+    }
+    if (body["showCursor"].isBool()) out.showCursor = body.boolean("showCursor");
     return true;
 }
 bool parseFiniteDouble(const std::string& raw, double& out) {
@@ -184,7 +204,8 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
                 rejectStatus = 401;
                 rejectMsg = "Authentication required.";
             } else {
-                sessions.emplace(key, Active{owner, ip, clientId, isDirect, session, r.authId});
+                sessions.emplace(key, Active{owner, ip, clientId, isDirect, session, r.authId,
+                                             recordSession(state.accessLog, owner, dns)});
                 idleSince.reset();
             }
         }
@@ -281,13 +302,7 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
             ip = i->second.hostIP.empty() ? net.ip : i->second.hostIP;
             sessDirect = i->second.direct;
             if (!sessDirect) {
-                for (const auto& peer : net.peers) {
-                    if (std::find(peer.ips.begin(), peer.ips.end(), i->second.owner) != peer.ips.end()) {
-                        if (!peer.curAddr.empty()) networkPath = "direct";
-                        else if (!peer.relay.empty()) networkPath = "relay:" + peer.relay;
-                        break;
-                    }
-                }
+                networkPath = lookupPeerNetworkInfo(net.peers, i->second.owner).networkPath;
             }
             if (r.method == "DELETE") {
                 recordSessionDiagLocked(state, session->diagnostics());
@@ -298,22 +313,10 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
         if (r.method == "POST" && r.path.ends_with("/stream")) {
             const auto bodyDoc = parseBody(r.body);
             if (!bodyDoc) return replyError(res, "Invalid JSON body", 400);
-            const auto body = bodyDoc.root();
-            std::optional<int> fps, cap;
-            std::optional<bool> showCursor;
+            StreamOptions opts;
             std::string parseErr;
-            if (!body["fps"].isNull()) {
-                int v = 0;
-                if (!parseFrameRate(body["fps"], v, &parseErr)) return replyError(res, parseErr, 400);
-                fps = v;
-            }
-            if (body.boolean("updateBitrate",false)) {
-                int v = 0;
-                if (!parseBitrateLimit(body, v, &parseErr)) return replyError(res, parseErr, 400);
-                cap = v;
-            }
-            if (body["showCursor"].isBool()) showCursor = body.boolean("showCursor");
-            if (!session->updateStream(fps, cap, showCursor, &parseErr)) return replyError(res, parseErr, 400);
+            if (!parseStreamOptions(bodyDoc.root(), opts, &parseErr)) return replyError(res, parseErr, 400);
+            if (!session->updateStream(opts.fps, opts.cap, opts.showCursor, &parseErr)) return replyError(res, parseErr, 400);
             return replyEmpty(res);
         }
         if (r.method == "POST" && r.path.ends_with("/display")) {
@@ -326,25 +329,14 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
             if (body["displayId"].isString()) displayID = body.str("displayId");
             else if (body["displayID"].isString()) displayID = body.str("displayID");
             if (displayID.empty()) return replyError(res, "Missing displayId", 400);
-            std::optional<int> fps, cap;
-            std::optional<bool> showCursor;
+            StreamOptions opts;
             std::string parseErr;
-            if (!body["fps"].isNull()) {
-                int v = 0;
-                if (!parseFrameRate(body["fps"], v, &parseErr)) return replyError(res, parseErr, 400);
-                fps = v;
-            }
-            if (body.boolean("updateBitrate", false)) {
-                int v = 0;
-                if (!parseBitrateLimit(body, v, &parseErr)) return replyError(res, parseErr, 400);
-                cap = v;
-            }
-            if (body["showCursor"].isBool()) showCursor = body.boolean("showCursor");
+            if (!parseStreamOptions(body, opts, &parseErr)) return replyError(res, parseErr, 400);
             auto outputs = available();
             auto d = std::find_if(outputs.begin(), outputs.end(), [&](const auto& disp) { return disp.id == displayID; });
             if (d == outputs.end()) return replyError(res, "Display unavailable", 404);
             const Display targetDisplay = *d;
-            if (!session->switchDisplay(targetDisplay, fps, cap, showCursor)) {
+            if (!session->switchDisplay(targetDisplay, opts.fps, opts.cap, opts.showCursor)) {
                 return replyError(res, session->expired() ? "Session closed" : "Could not switch display",
                                   session->expired() ? 404 : 500);
             }
@@ -484,10 +476,7 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
                 replyError(res, uploadErr.empty() ? "Could not create destination directory" : uploadErr, uploadStatus);
                 return;
             }
-            auto leaf = fs::filename(upload.path);
-            int n = WideCharToMultiByte(CP_UTF8, 0, leaf.data(), int(leaf.size()), nullptr, 0, nullptr, nullptr);
-            std::string utf8Name(n, '\0');
-            if (n > 0) WideCharToMultiByte(CP_UTF8, 0, leaf.data(), int(leaf.size()), utf8Name.data(), n, nullptr, nullptr);
+            const std::string utf8Name = i18n::toUtf8(fs::filename(upload.path));
             auto doc = MutJsonDoc::object();
             doc.root().set("name", utf8Name)
                       .set("path", upload.relativePath.empty() ? utf8Name : upload.relativePath)
@@ -535,10 +524,7 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
             return;
         }
         CloseHandle(upload.handle);
-        auto leaf = fs::filename(upload.path);
-        int n = WideCharToMultiByte(CP_UTF8, 0, leaf.data(), int(leaf.size()), nullptr, 0, nullptr, nullptr);
-        std::string utf8Name(n, '\0');
-        if (n > 0) WideCharToMultiByte(CP_UTF8, 0, leaf.data(), int(leaf.size()), utf8Name.data(), n, nullptr, nullptr);
+        const std::string utf8Name = i18n::toUtf8(fs::filename(upload.path));
         auto doc = MutJsonDoc::object();
         doc.root().set("name", utf8Name)
                   .set("path", upload.relativePath.empty() ? utf8Name : upload.relativePath)

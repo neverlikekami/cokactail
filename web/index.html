@@ -18,8 +18,14 @@
     <link rel="modulepreload" href="/i18n.js" />
     <link rel="modulepreload" href="/input.js" />
     <link rel="modulepreload" href="/input-sender.js" />
+    <link rel="modulepreload" href="/input-soft-keyboard.js" />
+    <link rel="modulepreload" href="/input-touch.js" />
     <link rel="modulepreload" href="/mobile-ui.js" />
+    <link rel="modulepreload" href="/overlay.js" />
+    <link rel="modulepreload" href="/panel-stream.js" />
     <link rel="modulepreload" href="/panels.js" />
+    <link rel="modulepreload" href="/presentation-watchdog.js" />
+    <link rel="modulepreload" href="/session.js" />
     <link rel="modulepreload" href="/transfer.js" />
     <link rel="modulepreload" href="/transfer-clipboard.js" />
     <link rel="modulepreload" href="/transfer-queue.js" />
@@ -30,7 +36,8 @@
         u.searchParams.delete('token');
         history.replaceState(null, '', u.pathname + u.search + u.hash);
       }
-      if (!window.__trInitialStatus) {
+      // A signed-in tab that is being reloaded asks with its session instead (api.js).
+      if (!window.__trInitialStatus && !sessionStorage.getItem('cokacremote.resume')) {
         window.__trStatusFetch = fetch('/api/status', { cache: 'no-store' });
         window.__trStatusFetch.catch(() => {});
       }
@@ -38,7 +45,7 @@
     <script type="module" src="/app.js"></script>
   </head>
   <body class="view-mode">
-    <main id="viewer" hidden>
+    <main id="viewer" class="booting">
       <div id="stage" tabindex="0" aria-label="Remote desktop" data-i18n-aria="stage.aria">
         <div id="desktopExtent" aria-hidden="true" hidden></div>
         <video id="screen" autoplay muted playsinline></video>

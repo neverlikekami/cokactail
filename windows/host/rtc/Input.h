@@ -12,7 +12,6 @@ public:
     explicit Input(RECT bounds, InputSink sink = nullptr, void* sinkCtx = nullptr)
         : bounds_(bounds), sink_(sink), sinkCtx_(sinkCtx) {}
     void setBounds(RECT bounds) { std::lock_guard lock(mutex_); bounds_ = bounds; }
-    void receive(std::string_view message);
     void receiveBinary(const uint8_t* data, size_t len);
     void release();
     void close();
@@ -25,7 +24,7 @@ private:
     void releaseMagnifyCtrl();
     void handleKey(std::string_view code, bool down);
     void handleWheel(double dxRaw, double dyRaw);
-    void handleMagnify(std::string_view phase, bool hasPos, double x, double y, double amount);
+    void handleMagnify(uint8_t phase, bool hasPos, double x, double y, double amount);
     void releaseLocked();
 
     RECT bounds_;
