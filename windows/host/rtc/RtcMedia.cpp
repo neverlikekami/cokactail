@@ -127,14 +127,63 @@ VideoPipeline::VideoPipeline(Display display,
                     suppressedPid,
                     suppressedPid != 0u ? bridgeRecovery.suppressedUntilMs : 0u);
             };
-            auto attachEncoderCallback = [&](Encoder& enc, std::atomic_uint64_t& packetCount) {
-                enc.setPacketCallback([stats, &onPacket, &packetCount](const EncodedPacket& p) {
+            auto attachEncoderCallback = [&](Encoder& enc, std::atomic_uint64_t& packetCount, std::atomic_bool& awaitKey) {
+                enc.setPacketCallback([stats, &onPacket, &packetCount, &awaitKey](const EncodedPacket& p) {
                     packetCount.fetch_add(1, std::memory_order_relaxed);
+                    // A reused encoder may still hold output from before it was set aside.
+                    if (p.key) awaitKey.store(false, std::memory_order_release);
+                    else if (awaitKey.load(std::memory_order_acquire)) return;
                     if (onPacket) onPacket(p, static_cast<uint32_t>(p.pts));
                     std::lock_guard lock(stats->mutex);
                     stats->frames++;
                     stats->seconds += p.encodeSeconds;
                 });
+            };
+
+            // Displays left by a switch keep their device and encoder for a while, because opening
+            // those is most of the time a switch takes. Their capture is stopped.
+            struct ParkedSource {
+                std::string displayId;
+                std::unique_ptr<Desktop> desktop;
+                std::unique_ptr<Encoder> encoder;
+                std::string implementation;
+                int openedFps = 0;
+                std::chrono::steady_clock::time_point since;
+            };
+            constexpr size_t kMaxParked = 3;
+            constexpr auto kParkedLifetime = std::chrono::minutes(10);
+            constexpr auto kReusedKeyFrameTimeout = std::chrono::seconds(1);
+            std::vector<ParkedSource> parked;
+            auto takeParked = [&](const Display& d, PixelSize size, int fps, bool wantHdr, int rate) -> std::optional<ParkedSource> {
+                auto it = std::find_if(parked.begin(), parked.end(), [&](const auto& p) { return p.displayId == d.id; });
+                if (it == parked.end()) return std::nullopt;
+                ParkedSource source = std::move(*it);
+                parked.erase(it);
+                if (source.desktop->width() != size.width || source.desktop->height() != size.height ||
+                    fps > source.openedFps || fps * 2 < source.openedFps ||
+                    !source.desktop->resume(d, wantHdr, stats->showCursor.load(std::memory_order_relaxed)))
+                    return std::nullopt;
+                source.encoder->setBitrate(rate);
+                return source;
+            };
+            // Drivers limit how many encoders may be open. If a hardware one cannot be had while some are
+            // parked, free those and try again, once if that does not help.
+            bool parkedCostsEncoder = true;
+            auto openEncoder = [&](Desktop& d, UINT vendor, int fps, int rate, std::string& implementation,
+                                   const std::vector<std::string>& failed, std::string* err) -> std::unique_ptr<Encoder> {
+                auto open = [&] {
+                    return d.texture()
+                        ? selectEncoder(d.texture(), vendor, codec, fps, rate, implementation, failed, err, h264Profile, d.isHdrOutput())
+                        : selectNv12Encoder(d.width(), d.height(), codec, fps, rate, implementation, failed, err, h264Profile);
+                };
+                auto result = open();
+                if ((!result || !isHardwareEncoderImplementation(implementation)) && !parked.empty() && parkedCostsEncoder) {
+                    result.reset();
+                    parked.clear();
+                    result = open();
+                    parkedCostsEncoder = result && isHardwareEncoderImplementation(implementation);
+                }
+                return result;
             };
 
             while (!stop.stop_requested()) {
@@ -155,6 +204,9 @@ VideoPipeline::VideoPipeline(Display display,
             bool iterFailed = false;
             {
                 std::atomic_uint64_t encoderPackets{0};
+                std::atomic_bool awaitKey{false};
+                bool reusedEncoder = false;
+                std::chrono::steady_clock::time_point reusedAt{};
                 HardwareEncoderWatchdog encoderWatchdog{};
                 std::unique_ptr<Desktop> desktop;
                 std::unique_ptr<Encoder> encoder;
@@ -170,23 +222,23 @@ VideoPipeline::VideoPipeline(Display display,
                     const auto targetSize = targetSizeFor(*pendingSwitch, initFps);
                     const bool wantHdr = hdr && !hdrFallback && codec == VideoCodec::H265 && pendingSwitch->hdr;
                     std::string switchErr;
-                    desktop = Desktop::create(*pendingSwitch, &switchErr, targetSize.width, targetSize.height, wantHdr);
-                    if (desktop) {
-                        encoder = desktop->texture()
-                            ? selectEncoder(desktop->texture(), pendingSwitch->vendor, codec,
-                                            initFps, initRate, implementation, failed, &switchErr, h264Profile, desktop->isHdrOutput())
-                            : selectNv12Encoder(desktop->width(), desktop->height(), codec,
-                                                initFps, initRate, implementation, failed, &switchErr, h264Profile);
+                    if (auto source = takeParked(*pendingSwitch, targetSize, initFps, wantHdr, initRate)) {
+                        desktop = std::move(source->desktop);
+                        encoder = std::move(source->encoder);
+                        implementation = std::move(source->implementation);
+                        openedFps = source->openedFps;
+                        reusedEncoder = true;
+                        reusedAt = std::chrono::steady_clock::now();
+                    }
+                    if (!reusedEncoder) desktop = Desktop::create(*pendingSwitch, &switchErr, targetSize.width, targetSize.height, wantHdr);
+                    if (desktop && !reusedEncoder) {
+                        encoder = openEncoder(*desktop, pendingSwitch->vendor, initFps, initRate, implementation, failed, &switchErr);
                         if (!encoder && desktop->isHdrOutput()) {
                             hdrFallback = true;
                             failed.clear();
                             desktop = Desktop::create(*pendingSwitch, &switchErr, targetSize.width, targetSize.height, false);
                             if (desktop) {
-                                encoder = desktop->texture()
-                                    ? selectEncoder(desktop->texture(), pendingSwitch->vendor, codec,
-                                                    initFps, initRate, implementation, failed, &switchErr, h264Profile, false)
-                                    : selectNv12Encoder(desktop->width(), desktop->height(), codec,
-                                                        initFps, initRate, implementation, failed, &switchErr, h264Profile);
+                                encoder = openEncoder(*desktop, pendingSwitch->vendor, initFps, initRate, implementation, failed, &switchErr);
                             }
                         }
                     }
@@ -212,12 +264,13 @@ VideoPipeline::VideoPipeline(Display display,
                         switchCv_.notify_all();
                         continue;
                     }
-                    openedFps = initFps;
+                    if (!reusedEncoder) openedFps = initFps;
                     appliedBitrate = initRate;
                     encoderForCpuInput = (desktop->texture() == nullptr);
                     encoderPackets.store(0, std::memory_order_release);
                     encoderWatchdog.reset(isHardwareEncoderImplementation(implementation));
-                    attachEncoderCallback(*encoder, encoderPackets);
+                    awaitKey.store(reusedEncoder, std::memory_order_release);
+                    attachEncoderCallback(*encoder, encoderPackets, awaitKey);
                     {
                         std::lock_guard lk(switchMutex_);
                         if (cancelledSeq_ >= pendingSeq) {
@@ -249,7 +302,23 @@ VideoPipeline::VideoPipeline(Display display,
                     const int initFps = std::max(1, stats->captureFps.load(std::memory_order_relaxed));
                     const auto targetSize = targetSizeFor(currentDisplay, initFps);
                     const bool wantHdr = hdr && !hdrFallback && codec == VideoCodec::H265 && currentDisplay.hdr;
-                    desktop = Desktop::create(currentDisplay, &iterErr, targetSize.width, targetSize.height, wantHdr);
+                    const int initRate = std::max(300000, targetBitrate_.load(std::memory_order_relaxed));
+                    // Only there after a switch to another display failed.
+                    if (auto source = takeParked(currentDisplay, targetSize, initFps, wantHdr, initRate)) {
+                        desktop = std::move(source->desktop);
+                        encoder = std::move(source->encoder);
+                        implementation = std::move(source->implementation);
+                        openedFps = source->openedFps;
+                        appliedBitrate = initRate;
+                        reusedEncoder = true;
+                        reusedAt = std::chrono::steady_clock::now();
+                        awaitKey.store(true, std::memory_order_release);
+                        encoderWatchdog.reset(isHardwareEncoderImplementation(implementation));
+                        attachEncoderCallback(*encoder, encoderPackets, awaitKey);
+                        stats->forceKeyFrame.store(true, std::memory_order_release);
+                    } else {
+                        desktop = Desktop::create(currentDisplay, &iterErr, targetSize.width, targetSize.height, wantHdr);
+                    }
                     if (!desktop) {
                         iterFailed = true;
                     } else {
@@ -288,6 +357,10 @@ VideoPipeline::VideoPipeline(Display display,
                                 switchRequested = true;
                                 break;
                             }
+                        }
+                        if (!parked.empty() &&
+                            std::chrono::steady_clock::now() - parked.front().since > kParkedLifetime) {
+                            parked.erase(parked.begin());
                         }
                         const int fps = std::max(1, stats->captureFps.load(std::memory_order_relaxed));
                         const auto desiredSize = targetSizeFor(currentDisplay, fps);
@@ -373,14 +446,16 @@ VideoPipeline::VideoPipeline(Display display,
                                 encoderWatchdog.reset(false);
                                 failed.clear();
                             }
+                            if (encoder && reusedEncoder && awaitKey.load(std::memory_order_acquire) &&
+                                now - reusedAt > kReusedKeyFrameTimeout) {
+                                encoder.reset();
+                                encoderPackets.store(0, std::memory_order_release);
+                                encoderWatchdog.reset(false);
+                            }
                             std::string encErr;
                             bool encOk = true;
                             if (!encoder) {
-                                encoder = desktop->texture()
-                                    ? selectEncoder(desktop->texture(), currentDisplay.vendor, codec,
-                                                    fps, rate, implementation, failed, &encErr, h264Profile, desktop->isHdrOutput())
-                                    : selectNv12Encoder(desktop->width(), desktop->height(), codec,
-                                                        fps, rate, implementation, failed, &encErr, h264Profile);
+                                encoder = openEncoder(*desktop, currentDisplay.vendor, fps, rate, implementation, failed, &encErr);
                                 if (!encoder && desktop->isHdrOutput()) {
                                     hdrFallback = true;
                                     recreateRequested = true;
@@ -394,7 +469,9 @@ VideoPipeline::VideoPipeline(Display display,
                                     encoderForCpuInput = (desktop->texture() == nullptr);
                                     encoderPackets.store(0, std::memory_order_release);
                                     encoderWatchdog.reset(isHardwareEncoderImplementation(implementation));
-                                    attachEncoderCallback(*encoder, encoderPackets);
+                                    reusedEncoder = false;
+                                    awaitKey.store(false, std::memory_order_release);
+                                    attachEncoderCallback(*encoder, encoderPackets, awaitKey);
                                     key = true;
                                     std::lock_guard lock(stats->mutex);
                                     stats->backend = implementation;
@@ -459,8 +536,13 @@ VideoPipeline::VideoPipeline(Display display,
                                     stats->errorCode.clear();
                                 }
                                 if (encoder) {
-                                    invalidateEncoderCache(implementation);
-                                    failed.push_back(implementation);
+                                    // A parked encoder may have gone stale, over a sleep for example. That says
+                                    // nothing against opening the same one afresh.
+                                    if (!reusedEncoder) {
+                                        invalidateEncoderCache(implementation);
+                                        failed.push_back(implementation);
+                                    }
+                                    reusedEncoder = false;
                                     encoder.reset();
                                     encoderPackets.store(0, std::memory_order_release);
                                     encoderWatchdog.reset(false);
@@ -510,6 +592,15 @@ VideoPipeline::VideoPipeline(Display display,
                             }
                         }
                     }
+                }
+                if (switchRequested && !iterFailed && desktop && encoder && !currentDisplay.window &&
+                    desktop->texture() && !desktop->isSoftwareCapture()) {
+                    encoder->setPacketCallback({});
+                    desktop->suspend();
+                    std::erase_if(parked, [&](const auto& p) { return p.displayId == currentDisplay.id; });
+                    if (parked.size() >= kMaxParked) parked.erase(parked.begin());
+                    parked.push_back({currentDisplay.id, std::move(desktop), std::move(encoder), implementation,
+                                      openedFps, std::chrono::steady_clock::now()});
                 }
             }
                 if (iterFailed) {

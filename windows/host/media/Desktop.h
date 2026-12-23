@@ -60,6 +60,10 @@ public:
     uint32_t probedBridgePid() const { return probedBridgePid_; }
     void setSoftwareBridgeRecoveryPolicy(uint64_t probeDelayMs, uint32_t suppressedPid,
                                          uint64_t suppressedUntilMs = 0);
+    // Stops capturing but keeps the device, surfaces and shaders, so a later resume() is quick.
+    void suspend();
+    // Restarts a suspended capture. False if the display changed meanwhile; create a new Desktop then.
+    bool resume(const Display& display, bool hdrOutput, bool showCursor);
     int width() const { return width_; }
     int height() const { return height_; }
     bool cursorEmbedded() const { return cursorEmbedded_; }

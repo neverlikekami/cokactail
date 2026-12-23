@@ -92,6 +92,37 @@ void Desktop::resetCachedCaptureState() {
     lastShowCursor_ = false;
 }
 
+void Desktop::suspend() {
+    graphics_.reset();
+    wgcBridge_.reset();
+    firstWgcFrameBy_ = 0;
+    fallbackDupDeadline_ = 0;
+    resetCachedCaptureState();
+}
+
+bool Desktop::resume(const Display& display, bool hdrOutput, bool showCursor) {
+    if (!monitorCapture_ || display.window || softwareGdiFallback_ || gdiSecureFallback_ || usingFallbackAdapter_)
+        return false;
+    if (!device_ || device_->GetDeviceRemovedReason() != S_OK) return false;
+    if (display.name != displayName_ || !EqualRect(&display.bounds, &bounds_) || !display.monitor || !display.adapter)
+        return false;
+    DXGI_ADAPTER_DESC1 adapter{};
+    if (FAILED(display.adapter->GetDesc1(&adapter)) ||
+        adapter.AdapterLuid.LowPart != adapterLuid_.LowPart || adapter.AdapterLuid.HighPart != adapterLuid_.HighPart)
+        return false;
+    if (isSecureDesktopActive() || checkThreadInputDesktop().mismatch) return false;
+    if (queryLiveOutputHdr(adapterLuid_, displayName_, display.output.Get(), display.hdr) != hdr_ ||
+        hdrOutput_ != (hdrOutput && hdr_))
+        return false;
+    monitor_ = display.monitor;
+    outputDevice_ = display.output;
+    if (hdr_) sdrWhiteScale_ = querySdrWhiteScale(displayName_);
+    const ULONGLONG now = GetTickCount64();
+    nextHdrCheckAt_ = now + 1000;
+    nextBridgeRetryAt_ = 0;
+    return openDefaultCapture(showCursor);
+}
+
 CaptureResult Desktop::captureFrame(unsigned timeout, bool showCursor, std::string* err) {
     cursorShape_ = querySystemCursorShape();
     if (softwareGdiFallback_) {

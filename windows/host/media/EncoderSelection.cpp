@@ -104,7 +104,10 @@ std::unique_ptr<Encoder> selectEncoder(ID3D11Texture2D* sample, UINT vendor, Vid
     };
     std::vector<Measured> ranked;
     std::unique_ptr<Encoder> ready;
+    // Go straight to the encoder chosen last time; the others are only worth opening if it fails.
+    bool cachedOnly = !cached.empty() && std::find(failed.begin(), failed.end(), cached) == failed.end();
     auto tryCandidate = [&](Candidate c, bool onCaptureGpu) {
+        if (cachedOnly && c.label != cached) return;
         if (std::find(failed.begin(), failed.end(), c.label) != failed.end()) return;
         std::string candErr;
         auto encoder = open(c, &candErr);
@@ -120,36 +123,46 @@ std::unique_ptr<Encoder> selectEncoder(ID3D11Texture2D* sample, UINT vendor, Vid
         }
         ranked.push_back({std::move(c), metrics});
     };
-    for (auto& name : encoders(vendor, codec)) {
-        tryCandidate({name, name, source}, true);
-        if (ready) return ready;
-    }
-    std::vector<EncoderMetrics> captureMetrics;
-    captureMetrics.reserve(ranked.size());
-    for (const auto& m : ranked) captureMetrics.push_back(m.metrics);
-    if (shouldProbeFallbackGpus(captureMetrics, fps)) {
-        ComPtr<IDXGIFactory1> factory;
-        if (!setHrError(adapter->GetParent(IID_PPV_ARGS(&factory)), "Enumerate fallback GPUs", err)) return nullptr;
-        for (UINT i = 0;; ++i) {
-            ComPtr<IDXGIAdapter1> other;
-            if (factory->EnumAdapters1(i, &other) != S_OK) break;
-            DXGI_ADAPTER_DESC1 d{};
-            other->GetDesc1(&d);
-            if ((d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) ||
-                (d.AdapterLuid.LowPart == info.AdapterLuid.LowPart && d.AdapterLuid.HighPart == info.AdapterLuid.HighPart))
-                continue;
-            ComPtr<ID3D11Device> device;
-            if (FAILED(D3D11CreateDevice(other.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-                nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, nullptr)))
-                continue;
-            ComPtr<ID3D10Multithread> guard;
-            if (SUCCEEDED(device.As(&guard))) guard->SetMultithreadProtected(TRUE);
-            for (auto& name : encoders(d.VendorId, codec)) {
-                tryCandidate({name, name + " (GPU " + std::to_string(i) + ")", device}, false);
-                if (ready) return ready;
+    auto scan = [&]() -> bool {
+        for (auto& name : encoders(vendor, codec)) {
+            tryCandidate({name, name, source}, true);
+            if (ready) return true;
+        }
+        std::vector<EncoderMetrics> captureMetrics;
+        captureMetrics.reserve(ranked.size());
+        for (const auto& m : ranked) captureMetrics.push_back(m.metrics);
+        if (shouldProbeFallbackGpus(captureMetrics, fps)) {
+            ComPtr<IDXGIFactory1> factory;
+            if (!setHrError(adapter->GetParent(IID_PPV_ARGS(&factory)), "Enumerate fallback GPUs", err)) return false;
+            for (UINT i = 0;; ++i) {
+                ComPtr<IDXGIAdapter1> other;
+                if (factory->EnumAdapters1(i, &other) != S_OK) break;
+                DXGI_ADAPTER_DESC1 d{};
+                other->GetDesc1(&d);
+                if ((d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) ||
+                    (d.AdapterLuid.LowPart == info.AdapterLuid.LowPart && d.AdapterLuid.HighPart == info.AdapterLuid.HighPart))
+                    continue;
+                const std::string suffix = " (GPU " + std::to_string(i) + ")";
+                if (cachedOnly && !cached.ends_with(suffix)) continue;
+                ComPtr<ID3D11Device> device;
+                if (FAILED(D3D11CreateDevice(other.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                    nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, nullptr)))
+                    continue;
+                ComPtr<ID3D10Multithread> guard;
+                if (SUCCEEDED(device.As(&guard))) guard->SetMultithreadProtected(TRUE);
+                for (auto& name : encoders(d.VendorId, codec)) {
+                    tryCandidate({name, name + suffix, device}, false);
+                    if (ready) return true;
+                }
             }
         }
+        return false;
+    };
+    if (cachedOnly) {
+        if (scan()) return ready;
+        cachedOnly = false;
     }
+    if (scan()) return ready;
     insertionSort(ranked.begin(), ranked.end(), [fps](const Measured& a, const Measured& b) {
         return encoderCandidateBetter(a.metrics, b.metrics, fps);
     });
