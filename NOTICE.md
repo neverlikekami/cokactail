@@ -55,6 +55,10 @@ The full license text is in [LICENSE](LICENSE). Notices for third-party code are
 The complete corresponding source of this version is this repository:
 <https://github.com/kstost/cokactail>.
 
+This unofficial Windows build is modified further. Its complete source is in the
+`windows-2.4` branch of <https://github.com/neverlikekami/cokactail>, with a tag for
+each release.
+
 The optional macOS viewer app, CokacRemote Viewer, is a separate program with its
 own repository and the same license: <https://github.com/kstost/cokactail-viewer>.
 

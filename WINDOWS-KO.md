@@ -34,8 +34,8 @@ CokacRemote 1.1.0(Windows 코드가 남아 있는 마지막 버전)에 TailRemot
 Visual Studio 2022 C++ Build Tools, Windows 11 SDK, CMake, Python 3이 필요합니다.
 
 ```powershell
-.\windows\release.ps1 -Version 1.6.0
+.\windows\release.ps1 -Version 1.6.1
 ```
 
-설치 파일은 `dist` 폴더에 생깁니다. 1.6.0은 이 개인용 빌드의 번호이며 원 제작자의 버전과 무관합니다.
-다른 사람이 접속하게 하려면 AGPL-3.0 13조에 따라 수정한 소스를 제공해야 합니다(접속 화면의 소스 링크도 변경).
+설치 파일은 `dist` 폴더에 생깁니다. 1.6.1은 이 개인용 빌드의 번호이며 원 제작자의 버전과 무관합니다.
+다른 사람이 접속하게 하려면 AGPL-3.0 13조에 따라 수정한 소스를 제공해야 합니다(접속 화면의 소스 링크는 이 빌드의 소스인 https://github.com/neverlikekami/cokactail 의 `windows-2.4` 브랜치를 가리킵니다. 직접 수정해 배포한다면 그 링크도 바꾸세요).
