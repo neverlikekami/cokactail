@@ -442,6 +442,9 @@ bool Session::switchDisplay(Display display, std::optional<int> fps, std::option
         return false;
     }
 
+    // The switch already sends a key frame. The viewer asks for one as well once the switch is
+    // answered; a second large frame would only delay the picture.
+    lastKeyframeReqMs_.store(std::max<uint64_t>(1, GetTickCount64()), std::memory_order_relaxed);
     display_ = std::move(display);
     {
         std::lock_guard dlock(displayIdMutex_);

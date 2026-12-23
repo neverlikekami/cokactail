@@ -4,6 +4,7 @@
 #include <roapi.h>
 #include <algorithm>
 #include <chrono>
+#include <future>
 #include <thread>
 #include <vector>
 
@@ -140,20 +141,94 @@ VideoPipeline::VideoPipeline(Display display,
                 });
             };
 
-            // Displays left by a switch keep their device and encoder for a while, because opening
-            // those is most of the time a switch takes. Their capture is stopped.
+            // Displays left by a switch keep their device and encoder until the session ends, because
+            // opening those is most of the time a switch takes. Their capture is stopped.
             struct ParkedSource {
                 std::string displayId;
                 std::unique_ptr<Desktop> desktop;
                 std::unique_ptr<Encoder> encoder;
                 std::string implementation;
                 int openedFps = 0;
-                std::chrono::steady_clock::time_point since;
             };
             constexpr size_t kMaxParked = 3;
-            constexpr auto kParkedLifetime = std::chrono::minutes(10);
             constexpr auto kReusedKeyFrameTimeout = std::chrono::seconds(1);
             std::vector<ParkedSource> parked;
+            // The other displays are opened in the background once the picture is steady, so that the
+            // first switch to each is quick too. Declared after everything it uses: its destructor waits.
+            constexpr auto kPrewarmDelay = std::chrono::milliseconds(1500);
+            std::string prewarmId;
+            std::future<std::optional<ParkedSource>> prewarm;
+            std::vector<std::string> prewarmTried;
+            int prewarmFps = 0;
+            // displays() is not free, so ask again only when the answer could differ.
+            struct PrewarmPick {
+                std::vector<std::string> seen;
+                std::optional<Display> display;
+            };
+            std::optional<PrewarmPick> nextPrewarm;
+            auto prewarmAt = std::chrono::steady_clock::now() + kPrewarmDelay;
+            auto isParked = [&](const std::string& id) {
+                return std::any_of(parked.begin(), parked.end(), [&](const auto& p) { return p.displayId == id; });
+            };
+            auto park = [&](ParkedSource source) {
+                std::erase_if(parked, [&](const auto& p) { return p.displayId == source.displayId; });
+                if (parked.size() >= kMaxParked) parked.erase(parked.begin());
+                parked.push_back(std::move(source));
+            };
+            auto collectPrewarmed = [&](bool wait) {
+                if (!prewarm.valid()) return;
+                if (!wait && prewarm.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+                auto source = prewarm.get();
+                if (source && !isParked(source->displayId) && source->displayId != currentDisplay.id) park(std::move(*source));
+            };
+            auto prewarmNext = [&](int fps) {
+                const auto now = std::chrono::steady_clock::now();
+                if (now < prewarmAt) return;
+                prewarmAt = now + kPrewarmDelay;
+                collectPrewarmed(false);
+                if (prewarm.valid() || currentDisplay.window) return;
+                if (fps != prewarmFps) {
+                    prewarmFps = fps;
+                    prewarmTried.clear();
+                    std::erase_if(parked, [&](const auto& p) { return fps > p.openedFps || fps * 2 < p.openedFps; });
+                }
+                if (parked.size() >= kMaxParked) return;
+                std::vector<std::string> skip = prewarmTried;
+                skip.push_back(currentDisplay.id);
+                for (const auto& p : parked) skip.push_back(p.displayId);
+                if (!nextPrewarm || nextPrewarm->seen != skip) {
+                    nextPrewarm = PrewarmPick{skip, std::nullopt};
+                    for (const auto& d : displays()) {
+                        if (std::find(skip.begin(), skip.end(), d.id) != skip.end()) continue;
+                        nextPrewarm->display = d;
+                        break;
+                    }
+                }
+                if (!nextPrewarm->display) return;
+                const Display d = *nextPrewarm->display;
+                prewarmId = d.id;
+                prewarmTried.push_back(d.id);
+                const auto size = targetSizeFor(d, fps);
+                const bool wantHdr = hdr && !hdrFallback && codec == VideoCodec::H265 && d.hdr;
+                const int rate = std::max(300000, targetBitrate_.load(std::memory_order_relaxed));
+                prewarm = std::async(std::launch::async, [d, size, fps, wantHdr, rate, codec, h264Profile]() -> std::optional<ParkedSource> {
+                    struct Apartment {
+                        HRESULT hr = RoInitialize(RO_INIT_MULTITHREADED);
+                        ~Apartment() { if (SUCCEEDED(hr)) RoUninitialize(); }
+                    } apartment;
+                    ParkedSource source;
+                    source.displayId = d.id;
+                    source.openedFps = fps;
+                    std::string err;
+                    source.desktop = Desktop::create(d, &err, size.width, size.height, wantHdr);
+                    if (!source.desktop || !source.desktop->texture() || source.desktop->isSoftwareCapture()) return std::nullopt;
+                    source.encoder = selectEncoder(source.desktop->texture(), d.vendor, codec, fps, rate, source.implementation,
+                                                   {}, &err, h264Profile, source.desktop->isHdrOutput());
+                    if (!source.encoder || !isHardwareEncoderImplementation(source.implementation)) return std::nullopt;
+                    source.desktop->suspend();
+                    return source;
+                });
+            };
             auto takeParked = [&](const Display& d, PixelSize size, int fps, bool wantHdr, int rate) -> std::optional<ParkedSource> {
                 auto it = std::find_if(parked.begin(), parked.end(), [&](const auto& p) { return p.displayId == d.id; });
                 if (it == parked.end()) return std::nullopt;
@@ -222,6 +297,8 @@ VideoPipeline::VideoPipeline(Display display,
                     const auto targetSize = targetSizeFor(*pendingSwitch, initFps);
                     const bool wantHdr = hdr && !hdrFallback && codec == VideoCodec::H265 && pendingSwitch->hdr;
                     std::string switchErr;
+                    // Already being opened: waiting is quicker than opening it a second time.
+                    if (prewarm.valid()) collectPrewarmed(prewarmId == pendingSwitch->id);
                     if (auto source = takeParked(*pendingSwitch, targetSize, initFps, wantHdr, initRate)) {
                         desktop = std::move(source->desktop);
                         encoder = std::move(source->encoder);
@@ -358,11 +435,8 @@ VideoPipeline::VideoPipeline(Display display,
                                 break;
                             }
                         }
-                        if (!parked.empty() &&
-                            std::chrono::steady_clock::now() - parked.front().since > kParkedLifetime) {
-                            parked.erase(parked.begin());
-                        }
                         const int fps = std::max(1, stats->captureFps.load(std::memory_order_relaxed));
+                        if (valid && encoder) prewarmNext(fps);
                         const auto desiredSize = targetSizeFor(currentDisplay, fps);
                         if (desiredSize.width != desktop->width() || desiredSize.height != desktop->height()) {
                             resetSoftwareBridgeRecovery(bridgeRecovery);
@@ -597,10 +671,7 @@ VideoPipeline::VideoPipeline(Display display,
                     desktop->texture() && !desktop->isSoftwareCapture()) {
                     encoder->setPacketCallback({});
                     desktop->suspend();
-                    std::erase_if(parked, [&](const auto& p) { return p.displayId == currentDisplay.id; });
-                    if (parked.size() >= kMaxParked) parked.erase(parked.begin());
-                    parked.push_back({currentDisplay.id, std::move(desktop), std::move(encoder), implementation,
-                                      openedFps, std::chrono::steady_clock::now()});
+                    park({currentDisplay.id, std::move(desktop), std::move(encoder), implementation, openedFps});
                 }
             }
                 if (iterFailed) {

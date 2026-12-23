@@ -136,11 +136,21 @@ function startViewer() {
   });
 
   const prefKey = () => 'cokacremote.display.' + display.id;
+  // These are fixed when a session is negotiated. If they differed between displays, every switch
+  // would need a new connection, so all displays share them.
+  const SESSION_PREFS = ['codec', 'audio'];
+  const SESSION_PREFS_KEY = 'cokacremote.sessionPrefs';
+  function saveSessionPrefs() {
+    try {
+      localStorage.setItem(SESSION_PREFS_KEY, JSON.stringify(Object.fromEntries(SESSION_PREFS.map((key) => [key, prefs[key]]))));
+    } catch {}
+  }
   function save() {
     if (!display || !prefs) return;
     try {
       localStorage.setItem(prefKey(), JSON.stringify(prefs));
     } catch {}
+    saveSessionPrefs();
   }
   const setLabel = (id, text) => {
     const el = $(id);
@@ -393,6 +403,14 @@ function startViewer() {
       const parsed = JSON.parse(localStorage.getItem(prefKey()) || '{}');
       if (parsed && typeof parsed === 'object') saved = parsed;
     } catch {}
+    let shared = null;
+    try {
+      const parsed = JSON.parse(localStorage.getItem(SESSION_PREFS_KEY) || 'null');
+      if (parsed && typeof parsed === 'object') shared = parsed;
+    } catch {}
+    for (const key of SESSION_PREFS) {
+      if (shared?.[key] !== undefined) saved[key] = shared[key];
+    }
     prefs = Object.fromEntries(Object.entries(DEFAULTS).map(([key, value]) => [key, saved[key] ?? value]));
     if (saved.dataSaver === undefined) {
       const oldBitrate = String(saved.maxBitrate ?? '');
@@ -400,6 +418,7 @@ function startViewer() {
     } else {
       prefs.dataSaver = Boolean(prefs.dataSaver);
     }
+    if (!shared) saveSessionPrefs();
     prefs.hdr = Boolean(prefs.hdr);
     prefs.fps = streamMode(prefs).fps;
     const hostCodecs = Array.isArray(host.codecs) ? host.codecs : [];
